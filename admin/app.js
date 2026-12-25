@@ -15,7 +15,6 @@
     var LOG_MAX = 300;
     var THEME_KEY = "warp.theme";
     var LAST_INIT_KEY = "warp.lastInit";
-    var MASK = "••••••••";
     var SVG_NS = "http://www.w3.org/2000/svg";
 
     /* 初始化流程参数（与后端 /api/reg 的语义保持一致） */
@@ -34,7 +33,6 @@
         subUrl: "",          // /api/subtoken 返回的真实订阅链接
         // 只缓存公钥/私钥两个字段，/api/keys 返回的 token、deviceId 一律不进内存
         keys: { wg: null, masque: null },
-        reveal: { wg: false, masque: false },
         logs: [],
         running: false,      // 初始化流程是否运行中
         activeStep: null,    // 当前步骤 id（wg / masque）
@@ -112,6 +110,8 @@
         modalImpact: $("modal-impact"),
         modalImpactTitle: $("modal-impact-title"),
         modalImpactList: $("modal-impact-list"),
+        modalConsent: $("modal-consent"),
+        modalConsentCheck: $("modal-consent-check"),
         modalCancel: $("modal-cancel"),
         modalConfirm: $("modal-confirm"),
 
@@ -193,17 +193,6 @@
         if (idx < 0) return "····";
         var token = String(url).slice(idx + 6);
         return token ? token.slice(-4) : "····";
-    }
-
-    /**
-     * 密钥掩码：保留少量首尾字符便于用户核对，中段一律遮蔽。
-     * 长度不足 12 时连首尾都不露出，避免整串被拼出来。
-     * @param {string} key 明文密钥
-     * @returns {string}
-     */
-    function maskKey(key) {
-        if (typeof key !== "string" || !key || key.length < 12) return MASK;
-        return key.slice(0, 6) + MASK + key.slice(-4);
     }
 
     /**
@@ -556,14 +545,12 @@
         } catch (e) {
             log("读取凭证密钥失败：" + (e && e.message ? e.message : e), "err");
             state.keys = { wg: null, masque: null };
-            state.reveal = { wg: false, masque: false };
             return;
         }
 
         if (!r.ok) {
             log("读取凭证密钥失败：" + errOf(r), "err");
             state.keys = { wg: null, masque: null };
-            state.reveal = { wg: false, masque: false };
             return;
         }
 
@@ -572,8 +559,6 @@
             wg: pickKeyPair(body.wg),
             masque: pickKeyPair(body.masque)
         };
-        // 取到的可能是新私钥（重新注册后），一律回到掩码态
-        state.reveal = { wg: false, masque: false };
     }
 
     /**
@@ -591,7 +576,6 @@
 
         // 先清空并按「无密钥」降级渲染，避免刷新瞬间还展示上一轮的旧密钥
         state.keys = { wg: null, masque: null };
-        state.reveal = { wg: false, masque: false };
         renderData();
 
         await loadKeys();
@@ -697,7 +681,7 @@
         return "第 " + (idx + 1) + " / 2 步 · " + STEP_LABEL[step];
     }
 
-    /** 渲染某段凭证卡：设备 ID / 注册时间 / 公钥 / 私钥（默认掩码）与按钮可用性。 */
+    /** 渲染某段凭证卡：设备 ID / 注册时间 / 公钥 / 私钥（明文展示）与按钮可用性。 */
     function renderCred(stage) {
         var card = document.querySelector('.cred[data-cred="' + stage + '"]');
         if (!card) return;
@@ -707,7 +691,6 @@
         var item = state.keys ? state.keys[stage] : null;
         var pubKey = item ? item.publicKey : "";
         var privKey = item ? item.privateKey : "";
-        var revealed = has && privKey && !!state.reveal[stage];
 
         card.classList.toggle("is-empty", !has);
 
@@ -739,14 +722,10 @@
 
         var privNode = card.querySelector('[data-field="priv"]');
         if (privNode) {
-            var privText = "未注册";
-            if (has && privKey) privText = revealed ? privKey : maskKey(privKey);
-            else if (has) privText = "—";
-            privNode.textContent = privText;
+            privNode.textContent = has ? (privKey || "—") : "未注册";
             privNode.classList.toggle("is-empty", !has || !privKey);
-            privNode.classList.toggle("is-masked", has && !!privKey && !revealed);
-            /* 仅明文态暴露完整私钥；掩码/空态清除 title，避免悬停泄露或展示掩码串 */
-            if (has && privKey && revealed) privNode.title = privKey;
+            /* 与公钥同构：单行省略号展示，完整明文挂在 title 悬停可见；无密钥时清空避免无意义提示 */
+            if (has && privKey) privNode.title = privKey;
             else privNode.removeAttribute("title");
         }
 
@@ -759,20 +738,6 @@
         if (privCopyBtn) {
             privCopyBtn.hidden = !has;
             privCopyBtn.disabled = !(has && privKey);
-        }
-        var privToggleBtn = card.querySelector('[data-action="toggle-priv"]');
-        if (privToggleBtn) {
-            privToggleBtn.hidden = !has;
-            privToggleBtn.disabled = !(has && privKey);
-            privToggleBtn.classList.toggle("is-active", !!revealed);
-            privToggleBtn.setAttribute("aria-pressed", revealed ? "true" : "false");
-            var textNode = privToggleBtn.querySelector("[data-toggle-text]");
-            if (textNode) textNode.textContent = revealed ? "隐藏" : "显示";
-            var useNode = privToggleBtn.querySelector("[data-eye-icon] use");
-            if (useNode) useNode.setAttribute("href", revealed ? "#i-eye-off" : "#i-eye");
-            var label = (stage === "wg" ? "WireGuard" : "MASQUE") + " 私钥" + (revealed ? "隐藏" : "显示");
-            privToggleBtn.setAttribute("aria-label", label);
-            privToggleBtn.title = label;
         }
     }
 
@@ -985,7 +950,32 @@
 
     /* ------------------------------ 确认弹窗 ------------------------------ */
 
-    var modalState = { resolve: null, lastFocus: null, closeTimer: null };
+    /* consented：用户是否已在本次弹窗里勾选同意条款（纯前端布尔标记，只用于放行确认按钮）；
+     * requireConsent：本次弹窗是否要求同意条款；每次打开都会重置，见 resetConsent。
+     * 注意：「同意与否」仅在前端判断，不随 /api/reg 请求发送（线上后端由用户自行更新，
+     * 前端不得改变请求契约，见 registerStage 的请求体只有 {stage}）。 */
+    var modalState = {
+        resolve: null,
+        lastFocus: null,
+        closeTimer: null,
+        requireConsent: false,
+        consented: false
+    };
+
+    /**
+     * 重置条款同意区：按需显隐并清空上一次的勾选状态。
+     * 每次 openConfirm 都调用，保证重新打开时复选框一定是未勾选、
+     * 确认按钮在需要同意时一定是禁用态（不残留上次的同意结果）。
+     * @param {boolean} required 本次弹窗是否要求用户同意 Cloudflare WARP 条款
+     */
+    function resetConsent(required) {
+        modalState.requireConsent = !!required;
+        modalState.consented = false;
+        if (el.modalConsent) el.modalConsent.hidden = !required;
+        if (el.modalConsentCheck) el.modalConsentCheck.checked = false;
+        // 仅用于把「待同意」禁用态与「执行中」禁用态的鼠标反馈区分开（见 app.css）
+        if (el.modal) el.modal.classList.toggle("is-consent-gated", !!required);
+    }
 
     /* 可聚焦节点：显式用 a[href] 而不是 [href]，否则会命中 SVG 里的 <use href>（不可聚焦，
      * 把焦点送进去会直接掉到 body，焦点陷阱就失效了）。 */
@@ -1021,7 +1011,10 @@
      * 打开确认弹窗并等待用户选择（不用原生 confirm）。
      * @param {{kicker?: string, icon?: string, iconClass?: string, title?: string, desc?: string,
      *          impactTitle?: string, impact?: Array<{text: string, icon?: string, tone?: string}>,
-     *          confirmText?: string, confirmClass?: string, cancelText?: string}} opts
+     *          confirmText?: string, confirmClass?: string, cancelText?: string,
+     *          requireConsent?: boolean}} opts
+     *        requireConsent=true 时显示「Cloudflare 1.1.1.1/WARP 条款同意区」，
+     *        未勾选同意前确认按钮保持禁用；勾选结果只记在 modalState.consented（纯前端判断）。
      * @returns {Promise<boolean>} true = 确认，false = 取消 / 关闭
      */
     function openConfirm(opts) {
@@ -1035,6 +1028,9 @@
             modalState.lastFocus = document.activeElement && typeof document.activeElement.focus === "function"
                 ? document.activeElement : null;
             modalState.resolve = resolve;
+
+            // 条款同意区：每次打开都先重置（复选框未勾选、不残留上次的同意状态）
+            resetConsent(!!opts.requireConsent);
 
             el.modalKicker.textContent = opts.kicker || "Confirm";
             el.modalTitle.textContent = opts.title || "确认操作";
@@ -1056,7 +1052,8 @@
             el.modalCancel.textContent = opts.cancelText || "取消";
             el.modalConfirm.textContent = opts.confirmText || "确认";
             setClass(el.modalConfirm, "btn " + (opts.confirmClass || "btn-primary"));
-            el.modalConfirm.disabled = false;
+            // 需要同意条款时确认按钮初始禁用，勾选后由复选框的 change 处理器启用
+            el.modalConfirm.disabled = modalState.requireConsent;
             el.modalCancel.disabled = false;
             el.modalClose.disabled = false;
 
@@ -1075,6 +1072,8 @@
 
     function closeModal(confirmed) {
         if (!modalState.resolve) return;
+        // 未勾选同意条款时不允许确认（按钮已禁用，这里再兜一层：回车 / 脚本触发也拦住）
+        if (confirmed && modalState.requireConsent && !modalState.consented) return;
         var resolve = modalState.resolve;
         modalState.resolve = null;
         var lastFocus = modalState.lastFocus;
@@ -1103,6 +1102,14 @@
         el.modalBackdrop.addEventListener("mousedown", function (ev) {
             if (ev.target === el.modalBackdrop) closeModal(false);
         });
+        // 条款同意：勾选时记为已同意并解锁确认按钮，取消勾选则重新禁用（仅前端状态，不发送到后端）
+        if (el.modalConsentCheck) {
+            el.modalConsentCheck.addEventListener("change", function () {
+                var checked = !!el.modalConsentCheck.checked;
+                modalState.consented = !!(checked && modalState.requireConsent);
+                el.modalConfirm.disabled = modalState.requireConsent ? !checked : false;
+            });
+        }
         document.addEventListener("keydown", function (ev) {
             if (!modalState.resolve) return;
             if (ev.key === "Escape") {
@@ -1325,7 +1332,7 @@
      * 注册单个阶段（POST /api/reg，body 只有 {stage}）。
      * 失败时把 error / tries 逐条写进日志，并抛出**原始失败原因**（不重复包前缀），
      * 由 autoInit 统一标记步骤 error 并拼成「WireGuard：<原因>」这样的汇总文案。
-     * 注册链路细节由后端决定，这里只传阶段名。
+     * 注册链路细节由后端决定，这里只传阶段名；条款同意仅在前端判断，不随请求发送。
      * @param {"wg"|"masque"} stage
      * @returns {Promise<any>} /api/reg 响应体
      */
@@ -1549,9 +1556,10 @@
                     { text: "已导入的客户端需要重新拉取订阅", icon: "i-refresh", tone: "is-accent" },
                     { text: "流程约需 10–40 秒，取决于注册服务响应速度", icon: "i-clock", tone: "" }
                 ],
-                confirmText: "开始重新初始化",
+                confirmText: "重新初始化",
                 confirmClass: "btn-primary",
-                cancelText: "取消"
+                cancelText: "取消",
+                requireConsent: true
             });
             if (!ok) return;
             stages = ["wg", "masque"];
@@ -1573,7 +1581,8 @@
                 ],
                 confirmText: "开始初始化",
                 confirmClass: "btn-primary",
-                cancelText: "取消"
+                cancelText: "取消",
+                requireConsent: true
             });
             if (!ok) return;
         }
@@ -1732,19 +1741,6 @@
         }
     }
 
-    /**
-     * 切换某段私钥的明文 / 掩码显示。
-     * @param {"wg"|"masque"} stage 阶段名
-     */
-    function toggleReveal(stage) {
-        var item = state.keys ? state.keys[stage] : null;
-        if (!item || !item.privateKey) return;
-        state.reveal[stage] = !state.reveal[stage];
-        renderCred(stage);
-        var label = stage === "wg" ? "WireGuard" : "MASQUE";
-        log(label + " 私钥已" + (state.reveal[stage] ? "显示" : "隐藏"), "info");
-    }
-
     /* ------------------------------ 刷新 ------------------------------ */
 
     async function refreshStatus() {
@@ -1817,7 +1813,6 @@
                 btn.addEventListener("click", function () {
                     if (action === "copy-pub") copyKey(stage, "pub", btn);
                     else if (action === "copy-priv") copyKey(stage, "priv", btn);
-                    else if (action === "toggle-priv") toggleReveal(stage);
                 });
             })(actions[i]);
         }
